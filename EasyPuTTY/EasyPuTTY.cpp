@@ -34,6 +34,8 @@ static bool g_debugClassRegistered = false;
 HHOOK g_hMouseHook = NULL;  // 钩子句柄
 BOOL g_insideHook = FALSE;  // 标记是否正在处理钩子回调
 HWND g_mouseHookWnd = NULL; // 当前拦截的putty窗体
+static BOOL g_pasteConfirmActive = FALSE; // 粘贴确认弹窗处理中，防止重入及焦点定时器抢焦点
+static BOOL g_swallowTabRButtonUp = FALSE; // 已把标签条上的右键转发给标签控件，吞掉配对的抬起消息
 
 // single global instance of TabWindowsInfo
 struct TabWindowsInfo g_tabWindowsInfo;
@@ -171,28 +173,34 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 
 // 剪贴板长度检查函数
 int clipboardLen() {
-	// 打开剪贴板
-	if (!OpenClipboard(NULL)) {
-		return 0;
-	}
+	// 剪贴板可能被其他程序短暂占用，重试几次，避免读到旧值
+	for (int attempt = 0; attempt < 5; ++attempt) {
+		if (!OpenClipboard(NULL)) {
+			Sleep(30);
+			continue;
+		}
 
-	int len = 0;
-	// 检查剪贴板是否包含文本数据
-	if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+		int len = 0;
 		HANDLE hData = GetClipboardData(CF_UNICODETEXT);
 		if (hData) {
-			// 锁定内存并获取指针
 			wchar_t* pszText = (wchar_t*)GlobalLock(hData);
 			if (pszText) {
-				len = wcslen(pszText);
-				// 解锁内存
+				len = (int)wcslen(pszText);
 				GlobalUnlock(hData);
 			}
 		}
+		CloseClipboard();
+		return len;
 	}
-	// 关闭剪贴板
-	CloseClipboard();
-	return len;
+	return 0;
+}
+
+// Putty 窗口为隐藏标题栏被上移，顶部会压在标签条上。
+// 判断屏幕坐标是否落在标签条窗口内，避免把标签右键误当成 Putty 右键粘贴。
+static BOOL IsPointOnTabStrip(POINT pt) {
+	HWND hTabCtrl = g_tabWindowsInfo.tabCtrlWinHandle;
+	RECT rcTab = { 0 };
+	return hTabCtrl && IsWindow(hTabCtrl) && GetWindowRect(hTabCtrl, &rcTab) && PtInRect(&rcTab, pt);
 }
 
 // 全局低级鼠标钩子回调（WH_MOUSE_LL）
@@ -203,6 +211,12 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 	if (nCode >= 0) {
 		// WH_MOUSE_LL 钩子的 lParam 是 MSLLHOOKSTRUCT*
 		MSLLHOOKSTRUCT* pMouse = (MSLLHOOKSTRUCT*)lParam;
+
+		// 与标签条上转发的右键配对，吞掉原始抬起消息
+		if (wParam == WM_RBUTTONUP && g_swallowTabRButtonUp) {
+			g_swallowTabRButtonUp = FALSE;
+			return 1;
+		}
 
 		// 1. 获取鼠标点击位置对应的窗口句柄
 		HWND hWndUnderMouse = WindowFromPoint(pMouse->pt);
@@ -217,6 +231,18 @@ LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 			if (GetClassNameW(hWndUnderMouse, className, 256)) {
 				// 比较类名是否为"PuTTY"（大小写敏感）
 				if (wcscmp(className, L"PuTTY") == 0) {
+					// 标签条中下部被上移的 Putty 窗口盖住，WindowFromPoint 会返回 PuTTY。
+					// 这种情况把右键转给标签控件（触发标签菜单），坚决不触发粘贴，
+					// 并且吞掉原始消息，避免 Putty 自己也收到右键。
+					if (IsPointOnTabStrip(pMouse->pt)) {
+						HWND hTabCtrl = g_tabWindowsInfo.tabCtrlWinHandle;
+						POINT pt = pMouse->pt;
+						ScreenToClient(hTabCtrl, &pt);
+						PostMessage(hTabCtrl, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(pt.x, pt.y));
+						PostMessage(hTabCtrl, WM_RBUTTONUP, 0, MAKELPARAM(pt.x, pt.y));
+						g_swallowTabRButtonUp = TRUE;
+						return 1;
+					}
 					g_mouseHookWnd = hWndUnderMouse;
 					PostMessage(g_mainWindowHandle, WM_ATTACH_RCLICK, wParam, NULL);
 					return 1;
@@ -412,6 +438,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 	case WM_TIMER: {
 		if (wParam == TIMER_ID_FOCUS) {
 			KillTimer(hWnd, TIMER_ID_FOCUS); // 关闭计时器
+			if (g_pasteConfirmActive) {
+				return 0; // 确认弹窗期间不要抢焦点，否则焦点会乱跳到 Putty 窗口
+			}
 			TCCUSTOMITEM tabCtrlItemInfo = { 0 };
 			HWND tabCtrlWinHandle = (&g_tabWindowsInfo)->tabCtrlWinHandle;
 			int sel = TabCtrl_GetCurSel(tabCtrlWinHandle);
@@ -463,10 +492,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		return 0;
 	}
 	case WM_ATTACH_RCLICK: {//putty右键粘贴
-		HWND hWndUnderMouse  = g_mouseHookWnd;
-		if (!hWndUnderMouse) {
+		// 连续右键会 Post 多个消息，弹窗期间直接丢弃，避免多个模态框嵌套
+		if (g_pasteConfirmActive) {
 			return 0;
-		} 
+		}
+		g_pasteConfirmActive = TRUE;
+
+		HWND hWndUnderMouse  = g_mouseHookWnd;
+		g_mouseHookWnd = NULL; // 无论是否弹窗都要清空，避免残留失效句柄
+		if (!hWndUnderMouse || !IsWindow(hWndUnderMouse)) {
+			g_pasteConfirmActive = FALSE;
+			return 0;
+		}
+
 		int len = clipboardLen();
 		if (len <= 200) {
 			g_insideHook = TRUE;  // 开始模拟前设置标记
@@ -475,15 +513,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			// 发送右键释放消息（完成点击）
 			SendMessage(hWndUnderMouse, WM_RBUTTONUP, 0, NULL);
 			g_insideHook = FALSE; // 模拟完成后清除标记
+			g_pasteConfirmActive = FALSE;
 			return 0;
 		}
 
 		wchar_t msg[256];
 		FormatString(msg, 256, IDS_TIP_CLIPBOARD_LEN, len);
-		int result = MessageBox(hWndUnderMouse,
-			msg,
-			GetString(IDS_TIP_CONFIRM_PASTE),
-			MB_OKCANCEL | MB_ICONQUESTION);
+		// GetString 返回共享静态缓冲区，调用前先拷出来；
+		// owner 必须设为主窗口，不能用被内嵌的 Putty 子窗口：
+		// 子窗口关闭/切标签后确认框会变成无主窗口且仍为模态，键盘焦点留在上面，
+		// 此时 Ctrl+C 会把确认框文本复制进剪贴板，且只能重启恢复。
+		wchar_t caption[256] = { 0 };
+		wcscpy_s(caption, _countof(caption), GetString(IDS_TIP_CONFIRM_PASTE));
+		int result = MessageBox(hWnd, msg, caption,
+			MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST);
 
 		if (result == IDOK) {
 			g_insideHook = TRUE;  // 开始模拟前设置标记
@@ -493,7 +536,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			SendMessage(hWndUnderMouse, WM_RBUTTONUP, 0, NULL);
 			g_insideHook = FALSE; // 模拟完成后清除标记
 		}
-		g_mouseHookWnd = NULL;
+		g_pasteConfirmActive = FALSE;
 		return 0;
 	}
 	case WM_HOTKEY: {
