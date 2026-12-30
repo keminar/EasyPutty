@@ -105,6 +105,9 @@ void ShowToast(HWND parent, const wchar_t* text) {
 	}
 }
 
+static void GetSessionCommand(HWND listView, int row, NameCommand& line);
+static void RunSessionCommand(HWND host, NameCommand& line, UINT attachCommand);
+
 // 宿主窗口的子类化过程
 LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	// 获取原始窗口过程
@@ -186,7 +189,7 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 				GetCursorPos(&pt);
 
 				// 检查是否右键点击了某个项目
-				LVHITTESTINFO hitTestInfo;
+				LVHITTESTINFO hitTestInfo = { 0 };
 				hitTestInfo.pt = pt;
 				ScreenToClient(hListView, &hitTestInfo.pt);
 
@@ -214,12 +217,25 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 					CheckMenuItem(hSubMenu, ID_LIST_FAVORITE, isFavorite ? MF_CHECKED : MF_UNCHECKED);
 				}
 
-				// 显示右键菜单（TrackPopupMenu是阻塞函数，会等待用户选择菜单项）
-				TrackPopupMenu(hSubMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-					pt.x, pt.y, 0, hwnd, NULL);
+				// 菜单打开期间搜索结果可能变化，先保存右键所指的会话。
+				NameCommand line = { 0 };
+				if (itemIndex >= 0) {
+					GetSessionCommand(hListView, itemIndex, line);
+				}
+				bool canOpen = line.name[0] && line.command[0];
+				EnableMenuItem(hSubMenu, ID_LIST_NEW_TAB, MF_BYCOMMAND | (canOpen ? MF_ENABLED : MF_GRAYED));
 
-				// 释放菜单资源
+				UINT command = TrackPopupMenu(hSubMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+					pt.x, pt.y, 0, hwnd, NULL);
 				DestroyMenu(hMenu);
+				if (command == ID_LIST_NEW_TAB) {
+					if (canOpen && IsWindow(hListView)) {
+						RunSessionCommand(hwnd, line, ID_LIST_NEW_TAB);
+					}
+				}
+				else if (command) {
+					SendMessage(hwnd, WM_COMMAND, command, 0);
+				}
 			}
 		}
 		break;
@@ -365,9 +381,16 @@ LRESULT CALLBACK HostWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 // 执行命令在新标签打开
 void execCommand(HWND hwnd, HWND hListView, int selectedItem, BOOL tab) {
 	NameCommand line = { 0 };
-	//第几列的值为启动命令
-	ListView_GetItemText(hListView, selectedItem, 2, line.command, sizeof(line.command));
-	ListView_GetItemText(hListView, selectedItem, 0, line.name, sizeof(line.name));
+	GetSessionCommand(hListView, selectedItem, line);
+	RunSessionCommand(hwnd, line, tab ? ID_LIST_ATTACH : 0);
+}
+
+static void GetSessionCommand(HWND hListView, int selectedItem, NameCommand& line) {
+	ListView_GetItemText(hListView, selectedItem, 0, line.name, _countof(line.name));
+	ListView_GetItemText(hListView, selectedItem, 2, line.command, _countof(line.command));
+	if (!line.command[0]) {
+		return;
+	}
 
 	// 获取凭证的密码
 	wchar_t type[128] = { 0 };
@@ -375,8 +398,8 @@ void execCommand(HWND hwnd, HWND hListView, int selectedItem, BOOL tab) {
 	wchar_t credentialPath[MAX_PATH] = { 0 };
 	wchar_t iniPath[MAX_PATH] = { 0 };
 	CredentialInfo credentialConfig = { 0 };
-	ListView_GetItemText(hListView, selectedItem, 1, type, sizeof(type));
-	ListView_GetItemText(hListView, selectedItem, 4, credential, sizeof(credential));
+	ListView_GetItemText(hListView, selectedItem, 1, type, _countof(type));
+	ListView_GetItemText(hListView, selectedItem, 4, credential, _countof(credential));
 	if (wcscmp(type, L"PuTTY") == 0) {
 		GetPuttyCredentialPath(credentialPath, MAX_PATH);
 		PathCombine(iniPath, credentialPath, credential);  // 合并目录和文件名
@@ -386,7 +409,10 @@ void execCommand(HWND hwnd, HWND hListView, int selectedItem, BOOL tab) {
 			swprintf(line.command, MAX_COMMAND_LEN, L"%s -pw %s", line.command, credentialConfig.password);
 		}
 	}
-	if (!tab) {
+}
+
+static void RunSessionCommand(HWND hwnd, NameCommand& line, UINT attachCommand) {
+	if (!attachCommand) {
 		wchar_t msgCaption[MAX_PATH] = { 0 };
 		wcscpy_s(msgCaption, _countof(msgCaption), GetString(IDS_MESSAGE_CAPTION));
 
@@ -418,8 +444,7 @@ void execCommand(HWND hwnd, HWND hListView, int selectedItem, BOOL tab) {
 	// 通过发送自定义消息获取主窗口句柄
 	HWND mainWindow = (HWND)SendMessage(hwnd, WM_GETMAINWINDOW, 0, 0);
 	if (mainWindow) {
-		// 转发按钮点击消息到主窗口
-		SendMessage(mainWindow, WM_COMMAND, ID_LIST_ATTACH, (LPARAM)&line);
+		SendMessage(mainWindow, WM_COMMAND, attachCommand, (LPARAM)&line);
 	}
 }
 

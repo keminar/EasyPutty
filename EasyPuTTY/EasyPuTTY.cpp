@@ -4,6 +4,7 @@
 #include "framework.h"
 #include "Resource.h"
 #include "EasyPuTTY.h"
+#include <string>
 
 #define MAX_LOADSTRING 256
 // 设置焦点定时
@@ -604,7 +605,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			SetFocus(g_hsearchEdit);
 			break;
 		case ID_HOTKEY_CLONE:
-			cloneTab(tabCtrlWinHandle);
+			cloneTab(tabCtrlWinHandle, TabCtrl_GetCurSel(tabCtrlWinHandle));
 			break;
 		}
 		break;
@@ -676,7 +677,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			return 0;
 		}
 		case ID_TAB_CLONE: {//克隆
-			cloneTab(tabCtrlWinHandle);
+			cloneTab(tabCtrlWinHandle, g_tabHitIndex);
 			break;
 		}
 		case ID_TAB_RENAME: {//重命名弹窗
@@ -878,6 +879,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			SplitTab(g_tabHitIndex, 4);
 			return 0;
 		}
+		case ID_LIST_NEW_TAB:
 		case ID_LIST_ATTACH: { // 点击启动程序并嵌入标签
 			wchar_t msgCaption[MAX_PATH] = { 0 };
 			int sel = TabCtrl_GetCurSel(tabCtrlWinHandle);
@@ -887,7 +889,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 				MessageBoxW(g_mainWindowHandle, GetString(IDS_NEED_COMMAND), msgCaption, MB_OK | MB_ICONINFORMATION);
 				return 0;
 			}
-			openAttach(tabCtrlWinHandle, sel, selLine->name, selLine->command);
+			if (wmId == ID_LIST_NEW_TAB || sel >= 0) {
+				openAttach(tabCtrlWinHandle, wmId == ID_LIST_NEW_TAB ? -1 : sel, selLine->name, selLine->command);
+			}
 			return 0;
 		}
 		default:
@@ -1010,101 +1014,116 @@ void QuitEasyPutty() {
 	PostMessage(g_mainWindowHandle, WM_CLOSE, 0, 0);
 }
 
-// 克隆标签
-void cloneTab(HWND tabCtrlWinHandle) {
-	TCCUSTOMITEM tabCtrlItemInfo = { 0 };
-	getTabItemInfo(tabCtrlWinHandle, g_tabHitIndex, &tabCtrlItemInfo);
-	// 检查克隆条件
-	if (tabCtrlItemInfo.attachProcessId == 0) {
-		return;
+// 根据宿主窗口定位标签，菜单打开期间其它标签仍可能关闭。
+static int FindTabByHostWindow(HWND tab, HWND hostWindow) {
+	if (hostWindow) {
+		int count = TabCtrl_GetItemCount(tab);
+		for (int i = 0; i < count; i++) {
+			if (getHostWindowForTabItem(tab, i) == hostWindow) {
+				return i;
+			}
+		}
 	}
-	// 获取旧标签名
-	wchar_t receivedText[256] = { 0 };  // 预先分配足够大的缓冲区
-	TCITEM tie = { 0 };
-	tie.mask = TCIF_TEXT;         // 只获取文本属性
-	tie.cchTextMax = 256;         // 缓冲区最大长度
-	tie.pszText = receivedText;   // 指向接收文本的缓冲区
-	SendMessage(tabCtrlWinHandle, TCM_GETITEM, g_tabHitIndex, (LPARAM)&tie);
-	// 新建标签
-	wchar_t msgCaption[MAX_PATH] = { 0 };
-	int newIndex = AddNewOverview(&g_tabWindowsInfo);
-	if (newIndex == -1) {
-		wcscpy_s(msgCaption, _countof(msgCaption), GetString(IDS_MESSAGE_CAPTION));
-		MessageBoxW(g_mainWindowHandle, GetString(IDS_TAB_CLONE_FAIL), msgCaption, MB_OK | MB_ICONINFORMATION);
-		return;
-	}
-	openAttach(tabCtrlWinHandle, newIndex, receivedText, tabCtrlItemInfo.command);
+	return -1;
 }
 
-// 从overview新建立 或者克隆
-void openAttach(HWND tabCtrlWinHandle, int selected, wchar_t* name, wchar_t* command) {
-	TCCUSTOMITEM tabCtrlItemInfo = { 0 };
-	HWND newHostWinHandle;
-	HWND puttyWindowHandle;
-	DWORD  dwThreadId;
-	HANDLE hWait = NULL;
-	HANDLE hProcess;
-	size_t commandLen;
-	RECT rc;
+// 克隆标签
+void cloneTab(HWND tabCtrlWinHandle, int sourceIndex) {
+	TCCUSTOMITEM sourceItem = { 0 };
+	getTabItemInfo(tabCtrlWinHandle, sourceIndex, &sourceItem);
+	if (!sourceItem.attachProcessId || !sourceItem.command) {
+		return;
+	}
 
-	newHostWinHandle = createHostWindow(g_appInstance, (&g_tabWindowsInfo)->parentWinHandle);
-	if (newHostWinHandle == NULL) {
+	wchar_t name[256] = { 0 };
+	TCITEM item = { 0 };
+	item.mask = TCIF_TEXT;
+	item.cchTextMax = _countof(name);
+	item.pszText = name;
+	if (!TabCtrl_GetItem(tabCtrlWinHandle, sourceIndex, &item)) {
+		return;
+	}
+
+	std::wstring command(sourceItem.command);
+	openAttach(tabCtrlWinHandle, -1, name, command.c_str(), sourceItem.hostWindowHandle);
+}
+
+// 从 overview 启动或克隆
+void openAttach(HWND tabCtrlWinHandle, int selected, const wchar_t* name, const wchar_t* command, HWND cloneSource) {
+	HWND parent = g_tabWindowsInfo.parentWinHandle;
+	HWND newHost = createHostWindow(g_appInstance, parent);
+	if (!newHost) {
 		wchar_t msgCaption[MAX_PATH] = { 0 };
 		wcscpy_s(msgCaption, _countof(msgCaption), GetString(IDS_MESSAGE_CAPTION));
 		MessageBoxW(NULL, GetString(IDS_TAB_CREATE_FAIL), msgCaption, MB_OK);
-		return ;
+		return;
+	}
+
+	HWND attached = createPuttyWindow(g_appInstance, newHost, command);
+	if (!attached || !IsWindow(attached)) {
+		DestroyWindow(newHost);
+		return;
+	}
+
+	TCCUSTOMITEM item = { 0 };
+
+	wchar_t title[256] = { 0 };
+	TruncateString(name, title, 18);
+	item.tcitemheader.mask = TCIF_TEXT | TCIF_PARAM;
+	item.tcitemheader.pszText = title;
+	item.hostWindowHandle = newHost;
+	item.attachWindowHandle = attached;
+	GetWindowThreadProcessId(attached, &item.attachProcessId);
+	item.processHandle = ProcessRegisterClose(item.attachProcessId, &item.waitHandle);
+	size_t commandLen = wcslen(command) + 1;
+	item.command = new wchar_t[commandLen];
+	wcscpy_s(item.command, commandLen, command);
+
+	bool newTab = selected < 0;
+	if (newTab) {
+		int insertAt = TabCtrl_GetItemCount(tabCtrlWinHandle);
+		if (cloneSource) {
+			int sourceIndex = FindTabByHostWindow(tabCtrlWinHandle, cloneSource);
+			insertAt = sourceIndex < 0 ? -1 : sourceIndex + 1;
+		}
+		item.tcitemheader.mask |= TCIF_IMAGE;
+		item.tcitemheader.iImage = -1;
+		selected = insertAt < 0 ? -1 : TabCtrl_InsertItem(tabCtrlWinHandle, insertAt, &item);
+		if (selected < 0) {
+			ProcessUnRegisterClose(item.waitHandle, item.processHandle);
+			delete[] item.command;
+			PostMessage(attached, WM_CLOSE, 0, 0);
+			DestroyWindow(newHost);
+			wchar_t msgCaption[MAX_PATH] = { 0 };
+			wcscpy_s(msgCaption, _countof(msgCaption), GetString(IDS_MESSAGE_CAPTION));
+			MessageBoxW(g_mainWindowHandle, GetString(cloneSource ? IDS_TAB_CLONE_FAIL : IDS_TAB_CREATE_FAIL),
+				msgCaption, MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+		g_tabWindowsInfo.tabIncrementor++;
 	}
 	else {
-		getTabItemInfo(tabCtrlWinHandle, selected, &tabCtrlItemInfo);
-		// 创建新的标签页，创建其他进程需要attachWinHandle打底，不然如explorer进程测试显示会有问题
-		puttyWindowHandle = createPuttyWindow(g_appInstance, newHostWinHandle, command);
-		if (puttyWindowHandle && IsWindow(puttyWindowHandle)) {
-			if (tabCtrlItemInfo.hostWindowHandle && IsWindow(tabCtrlItemInfo.hostWindowHandle)) {
-				DestroyWindow(tabCtrlItemInfo.hostWindowHandle); // 会自动销毁所有子控件
-			}
-			GetWindowThreadProcessId(puttyWindowHandle, &dwThreadId);
-			hProcess = ProcessRegisterClose(dwThreadId, &hWait);
-
-			// 输出调试日志
-			LOG_INFO(L"hostWindow: %p", newHostWinHandle);
-
-			tabCtrlItemInfo.hostWindowHandle = newHostWinHandle;
-			tabCtrlItemInfo.attachWindowHandle = puttyWindowHandle;
-			tabCtrlItemInfo.attachProcessId = dwThreadId;
-			// 按照命令长度申请合适大小的内存，并存储字符
-			commandLen = wcslen(command) + 1;
-			if (tabCtrlItemInfo.command == NULL) {
-				tabCtrlItemInfo.command = new wchar_t[commandLen];
-			}
-			wcscpy_s(tabCtrlItemInfo.command, commandLen, command);
-			if (hProcess) {
-				tabCtrlItemInfo.processHandle = hProcess;
-				tabCtrlItemInfo.waitHandle = hWait;
-			}
-
-			// 要更新数据，窗口大小调整时才随动
-			TabCtrl_SetItem(tabCtrlWinHandle, selected, &tabCtrlItemInfo);
-
-			// 修改选项卡标题
-			wchar_t cutTitle[256] = { 0 };
-			TruncateString(name, cutTitle, 18);
-			TCITEM tie = { 0 };
-			tie.mask = TCIF_TEXT;
-			tie.pszText = cutTitle;
-			SendMessage(tabCtrlWinHandle, TCM_SETITEM, selected, (LPARAM)&tie);
-
-			GetClientRect((&g_tabWindowsInfo)->parentWinHandle, &rc);
-			rc = getTabRect(&g_tabWindowsInfo, rc);
-			TabCtrl_AdjustRect(tabCtrlWinHandle, FALSE, &rc);
-			setTabWindowPos(tabCtrlItemInfo.hostWindowHandle, puttyWindowHandle, rc, TRUE);
-
-			if (wcsstr(command, L"putty") != NULL) {
-				sendInputHotkey();
-			}
+		TCCUSTOMITEM oldItem = { 0 };
+		getTabItemInfo(tabCtrlWinHandle, selected, &oldItem);
+		TabCtrl_SetItem(tabCtrlWinHandle, selected, &item);
+		delete[] oldItem.command;
+		if (oldItem.hostWindowHandle && IsWindow(oldItem.hostWindowHandle)) {
+			DestroyWindow(oldItem.hostWindowHandle);
 		}
-		else {
-			DestroyWindow(newHostWinHandle);
-		}
+	}
+
+	LOG_INFO(L"hostWindow: %p", newHost);
+	RECT rc;
+	GetClientRect(parent, &rc);
+	rc = getTabRect(&g_tabWindowsInfo, rc);
+	TabCtrl_AdjustRect(tabCtrlWinHandle, FALSE, &rc);
+	setTabWindowPos(newHost, attached, rc, TRUE);
+	if (newTab) {
+		selectTab(tabCtrlWinHandle, selected);
+	}
+
+	if (wcsstr(command, L"putty") != NULL) {
+		sendInputHotkey();
 	}
 }
 // 注册回调
@@ -1202,7 +1221,13 @@ static LRESULT ShowTabContextMenu(HWND tab, HMENU menu, HWND owner, POINT screen
 	EnableMenuItem(menu, ID_TAB_MOVETORIGHTMOST, !(tabIndex < (numTabs - 1)));
 	EnableMenuItem(menu, ID_TAB_CLONE, (tabCtrlItemInfo.command == NULL));
 
-	TrackPopupMenu(menu, TPM_RIGHTBUTTON, screenPoint.x, screenPoint.y, 0, owner, NULL);
+	UINT command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPoint.x, screenPoint.y, 0, owner, NULL);
+	if (command) {
+		g_tabHitIndex = FindTabByHostWindow(tab, tabCtrlItemInfo.hostWindowHandle);
+		if (g_tabHitIndex >= 0) {
+			SendMessage(owner, WM_COMMAND, command, 0);
+		}
+	}
 	return 1;
 }
 

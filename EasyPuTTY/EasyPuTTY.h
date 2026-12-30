@@ -45,12 +45,12 @@ void DetachTab(HWND tabCtrlWinHandle, int indexTab, HWND newParent);
 HANDLE ProcessRegisterClose(DWORD dwThreadId, HANDLE* hWait);
 void ProcessUnRegisterClose(HANDLE hWait, HANDLE hProcess);
 void CALLBACK ProcessEndCallback(PVOID lpParameter, BOOLEAN TimerOrWaitFired);
-void openAttach(HWND tabCtrlWinHandle, int selected, wchar_t* name, wchar_t* command);
+void openAttach(HWND tabCtrlWinHandle, int selected, const wchar_t* name, const wchar_t* command, HWND cloneSource = NULL);
 void PerformSearch(HWND hWnd);
 int clipboardLen();
 void registerAccel(HWND hWnd);
 void unRegisterAccel(HWND hWnd);
-void cloneTab(HWND tabCtrlWinHandle);
+void cloneTab(HWND tabCtrlWinHandle, int sourceIndex);
 void SplitTab(int g_tabHitIndex, int pos);
 
 void createDebugWindow();

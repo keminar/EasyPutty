@@ -221,6 +221,7 @@
 #define ID_SPLITSCREEN_BOTTOM32832      32832
 #define ID_LIST_FAVORITE                32833
 #define ID_FILTER_FAVORITE              32835
+#define ID_LIST_NEW_TAB                 32836
 #define IDC_STATIC                      -1
 
 // Next default values for new objects
@@ -229,7 +230,7 @@
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NO_MFC                     1
 #define _APS_NEXT_RESOURCE_VALUE        142
-#define _APS_NEXT_COMMAND_VALUE         32836
+#define _APS_NEXT_COMMAND_VALUE         32837
 #define _APS_NEXT_CONTROL_VALUE         1051
 #define _APS_NEXT_SYMED_VALUE           110
 #endif

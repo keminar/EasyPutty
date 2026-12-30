@@ -1,9 +1,10 @@
 #pragma once
 
 #include "attach.h"
+#include <string>
 
 DWORD  dwThreadId;
-wchar_t commandLine[MAX_PATH];
+bool launchExplorer;
 
 // 回调函数：用于查找PuTTY窗口
 BOOL CALLBACK EnumPuTTYWindows(HWND hwnd, LPARAM lParam) {
@@ -15,7 +16,7 @@ BOOL CALLBACK EnumPuTTYWindows(HWND hwnd, LPARAM lParam) {
 	}
 	if (wcsstr(szTitle, L"资源管理器") != NULL) {
 		// 资源管理器进程id匹配不到,也不符合IsWindowVisible
-		if (wcsstr(commandLine, L"explorer") != NULL) {
+		if (launchExplorer) {
 			*(HWND*)lParam = hwnd;
 			return FALSE; // 停止枚举
 		}
@@ -45,11 +46,11 @@ HWND createPuttyWindow(HINSTANCE hInstance, HWND hostWindow, const wchar_t* putt
 	PROCESS_INFORMATION pi;
 
 	// 创建进程启动信息
-	wcscpy_s(commandLine, MAX_PATH, puttyPath);
+	std::wstring commandLine(puttyPath);
 
 	if (!CreateProcessW(
 		NULL,
-		commandLine,
+		&commandLine[0],
 		NULL,
 		NULL,
 		FALSE,
@@ -69,6 +70,7 @@ HWND createPuttyWindow(HINSTANCE hInstance, HWND hostWindow, const wchar_t* putt
 	CloseHandle(pi.hProcess);
 	CloseHandle(pi.hThread);
 	dwThreadId = pi.dwProcessId;
+	launchExplorer = wcsstr(puttyPath, L"explorer") != NULL;
 
 	// 等待PuTTY窗口创建（需要短暂延时）
 	HWND puttyHwnd = NULL;
