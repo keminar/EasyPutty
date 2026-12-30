@@ -10,7 +10,6 @@
 // 设置焦点定时
 #define TIMER_ID_FOCUS 10
 // 自定义消息：通知主窗口 Attach窗口 被点击
-#define WM_ATTACH_CLICK (WM_USER + 1001)
 #define WM_ATTACH_RCLICK (WM_USER + 1002)
 #define WM_TAB_RCLICK (WM_USER + 1004)
 
@@ -34,10 +33,10 @@ HWND g_debugWindow; // 日志窗口
 static bool g_debugClassRegistered = false;
 
 HHOOK g_hMouseHook = NULL;  // 钩子句柄
-BOOL g_insideHook = FALSE;  // 标记是否正在处理钩子回调
-HWND g_mouseHookWnd = NULL; // 当前拦截的putty窗体
 static BOOL g_pasteConfirmActive = FALSE; // 粘贴确认弹窗处理中，防止重入及焦点定时器抢焦点
-static BOOL g_swallowTabRButtonUp = FALSE;
+static BOOL g_tabMenuActive = FALSE;
+enum class RightClickTarget { None, Tab, Terminal };
+static RightClickTarget g_rightClickTarget = RightClickTarget::None;
 static POINT g_tabRButtonDownPoint;
 
 // single global instance of TabWindowsInfo
@@ -245,55 +244,76 @@ static int GetTabIndexAtPhysicalPoint(HWND tab, POINT point) {
 	return -1;
 }
 
-// 全局低级鼠标钩子回调（WH_MOUSE_LL）
-LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
-	if (g_insideHook) {
-		return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
-	}
-	if (nCode >= 0) {
-		// WH_MOUSE_LL 钩子的 lParam 是 MSLLHOOKSTRUCT*
-		MSLLHOOKSTRUCT* pMouse = (MSLLHOOKSTRUCT*)lParam;
+static BOOL IsPuttyWindow(HWND window) {
+	wchar_t className[16];
+	return GetClassNameW(window, className, ARRAYSIZE(className)) && wcscmp(className, L"PuTTY") == 0;
+}
 
-		// Consume the matching release before opening the menu at the press position.
-		if (wParam == WM_RBUTTONUP && g_swallowTabRButtonUp) {
-			g_swallowTabRButtonUp = FALSE;
-			PostMessage(g_mainWindowHandle, WM_TAB_RCLICK, g_tabRButtonDownPoint.x, g_tabRButtonDownPoint.y);
+static BOOL IsTabTerminal(HWND window) {
+	HWND host = GetAncestor(window, GA_PARENT);
+	return host && GetAncestor(host, GA_PARENT) == g_mainWindowHandle && IsPuttyWindow(window);
+}
+
+// The visible page (including the overview header) can overlap the tab strip.
+static BOOL IsSelectedPageHit(HWND window) {
+	HWND tab = g_tabWindowsInfo.tabCtrlWinHandle;
+	TCCUSTOMITEM item = { 0 };
+	getTabItemInfo(tab, TabCtrl_GetCurSel(tab), &item);
+	HWND host = item.hostWindowHandle;
+	if (!host || GetAncestor(host, GA_PARENT) != g_mainWindowHandle) {
+		return FALSE;
+	}
+	if (window == host || IsChild(host, window)) {
+		return TRUE;
+	}
+
+	// A reparented popup and its children may fail IsChild against the host.
+	HWND attachment = item.attachWindowHandle;
+	return attachment && GetAncestor(attachment, GA_PARENT) == host &&
+		(window == attachment || IsChild(attachment, window));
+}
+
+static BOOL IsTabStripHit(HWND window, POINT point) {
+	HWND tab = g_tabWindowsInfo.tabCtrlWinHandle;
+	RECT strip;
+	return GetVisiblePhysicalClientRect(tab, &strip) && PtInRect(&strip, point) &&
+		(window == tab || window == g_mainWindowHandle || IsSelectedPageHit(window));
+}
+
+static BOOL IsManagedEnabledTerminal(HWND window) {
+	return IsWindowVisible(window) && IsWindowEnabled(window) &&
+		(IsTabTerminal(window) || (IsManagedPuTTY(window) && IsPuttyWindow(window)));
+}
+
+// Only claim right clicks on visible EasyPuTTY UI or its embedded terminals.
+LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+	if (nCode == HC_ACTION && wParam == WM_RBUTTONUP && g_rightClickTarget != RightClickTarget::None) {
+		RightClickTarget target = g_rightClickTarget;
+		g_rightClickTarget = RightClickTarget::None;
+		if (target == RightClickTarget::Tab) {
+			POINT point = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)->pt;
+			HWND window = WindowFromPhysicalPoint(point);
+			if (window == g_mainWindowHandle || IsChild(g_mainWindowHandle, window) || IsSelectedPageHit(window)) {
+				PostMessage(g_mainWindowHandle, WM_TAB_RCLICK, g_tabRButtonDownPoint.x, g_tabRButtonDownPoint.y);
+			}
+		}
+		return 1;
+	}
+
+	if (nCode == HC_ACTION && wParam == WM_RBUTTONDOWN && !g_tabMenuActive) {
+		POINT point = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)->pt;
+		HWND window = WindowFromPhysicalPoint(point);
+		if (IsTabStripHit(window, point)) {
+			g_tabRButtonDownPoint = point;
+			g_rightClickTarget = RightClickTarget::Tab;
 			return 1;
 		}
-
-		if (wParam != WM_LBUTTONDOWN && wParam != WM_RBUTTONDOWN) {
-			return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
-		}
-		HWND hWndUnderMouse = WindowFromPhysicalPoint(pMouse->pt);
-		 
-		if (hWndUnderMouse && wParam == WM_LBUTTONDOWN) {
-			DWORD dwThreadId = 0;
-			GetWindowThreadProcessId(hWndUnderMouse, &dwThreadId);
-			SendMessage(g_mainWindowHandle, WM_ATTACH_CLICK, wParam, (LPARAM)dwThreadId);
-		}
-		else if (hWndUnderMouse && wParam == WM_RBUTTONDOWN) {
-			wchar_t className[256];
-			BOOL isPutty = GetClassNameW(hWndUnderMouse, className, ARRAYSIZE(className)) &&
-				wcscmp(className, L"PuTTY") == 0;
-			HWND tab = g_tabWindowsInfo.tabCtrlWinHandle;
-			// SetParent does not change PuTTY's window style. Follow the actual parents.
-			HWND host = isPutty ? GetAncestor(hWndUnderMouse, GA_PARENT) : NULL;
-			BOOL isEmbeddedPutty = host && GetAncestor(host, GA_PARENT) == g_mainWindowHandle;
-			RECT strip;
-			if ((hWndUnderMouse == tab || hWndUnderMouse == g_mainWindowHandle || isEmbeddedPutty) &&
-				GetVisiblePhysicalClientRect(tab, &strip) && PtInRect(&strip, pMouse->pt)) {
-				g_tabRButtonDownPoint = pMouse->pt;
-				g_swallowTabRButtonUp = TRUE;
-				return 1;
-			}
-			if (isPutty) {
-				g_mouseHookWnd = hWndUnderMouse;
-				PostMessage(g_mainWindowHandle, WM_ATTACH_RCLICK, wParam, NULL);
-				return 1;
-			}
+		if (IsManagedEnabledTerminal(window) &&
+			PostMessage(g_mainWindowHandle, WM_ATTACH_RCLICK, reinterpret_cast<WPARAM>(window), 0)) {
+			g_rightClickTarget = RightClickTarget::Terminal;
+			return 1;
 		}
 	}
-	// 传递消息给下一个钩子
 	return CallNextHookEx(g_hMouseHook, nCode, wParam, lParam);
 }
 
@@ -480,108 +500,50 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 	}
 	case WM_TIMER: {
 		if (wParam == TIMER_ID_FOCUS) {
-			KillTimer(hWnd, TIMER_ID_FOCUS); // 关闭计时器
-			if (g_pasteConfirmActive) {
-				return 0; // 确认弹窗期间不要抢焦点，否则焦点会乱跳到 Putty 窗口
+			KillTimer(hWnd, TIMER_ID_FOCUS);
+			if (g_pasteConfirmActive || g_tabMenuActive || GetForegroundWindow() != hWnd) {
+				return 0;
 			}
-			TCCUSTOMITEM tabCtrlItemInfo = { 0 };
-			HWND tabCtrlWinHandle = (&g_tabWindowsInfo)->tabCtrlWinHandle;
-			int sel = TabCtrl_GetCurSel(tabCtrlWinHandle);
-			if (sel != -1) {
-				getTabItemInfo(tabCtrlWinHandle, sel, &tabCtrlItemInfo);
-				// tab焦点不能写在TabCtrl_GetCurSel前
-				if (tabCtrlItemInfo.attachWindowHandle) {
-					SetForegroundWindow(tabCtrlItemInfo.attachWindowHandle);
-					for (int i = 0; i < 100; i++) {
-						// 很重要，当为前台窗口才能设置焦点
-						if (tabCtrlItemInfo.attachWindowHandle == GetForegroundWindow()) {
-							// 设置焦点
-							SetFocus(tabCtrlItemInfo.attachWindowHandle);
-							break;
-						}
-						Sleep(30);
-					}
-				}
+
+			HWND tab = g_tabWindowsInfo.tabCtrlWinHandle;
+			TCCUSTOMITEM item = { 0 };
+			getTabItemInfo(tab, TabCtrl_GetCurSel(tab), &item);
+			if (IsWindowVisible(item.attachWindowHandle) && IsWindowEnabled(item.attachWindowHandle)) {
+				SetFocus(item.attachWindowHandle);
 			}
 		}
 		return 0;
-	}	
+	}
 	case WM_ACTIVATE: {
-		// 窗口切换激活，设置焦点
-		switch (LOWORD(wParam)) {
-		case WA_ACTIVE: { //（非鼠标点击，鼠标点击激活焦点不能失去，否则主窗体功能没法用）
-			// 将现有窗口设置先置顶再取消
-			SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-			SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+		if (LOWORD(wParam) == WA_ACTIVE && !g_tabMenuActive) {
 			SetTimer(hWnd, TIMER_ID_FOCUS, 100, NULL);
-			break;
-		}
 		}
 		break;
-	}
-	case WM_ATTACH_CLICK: {//在attach程序上点击左键
-		DWORD PID = (DWORD)lParam;
-		HWND tabCtrlWinHandle = (&g_tabWindowsInfo)->tabCtrlWinHandle;
-		int sel = TabCtrl_GetCurSel(tabCtrlWinHandle);
-		if (sel != -1) {
-			TCCUSTOMITEM tabCtrlItemInfo = { 0 };
-			getTabItemInfo(tabCtrlWinHandle, sel, &tabCtrlItemInfo);
-			if (tabCtrlItemInfo.attachWindowHandle && tabCtrlItemInfo.attachProcessId == PID) {
-				//先置顶再取消，解决窗口层级问题
-				SetWindowPos(hWnd, HWND_TOPMOST,  0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-				SetWindowPos(hWnd, HWND_NOTOPMOST,0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-			}
-		}
-		return 0;
 	}
 	case WM_TAB_RCLICK: {
 		POINT screenPoint = { static_cast<LONG>(wParam), static_cast<LONG>(lParam) };
 		return ShowTabContextMenu(g_tabWindowsInfo.tabCtrlWinHandle, g_tabWindowsInfo.tabMenuHandle, hWnd, screenPoint);
 	}
-	case WM_ATTACH_RCLICK: {//putty右键粘贴
-		// 连续右键会 Post 多个消息，弹窗期间直接丢弃，避免多个模态框嵌套
-		if (g_pasteConfirmActive) {
+	case WM_ATTACH_RCLICK: {
+		HWND terminal = reinterpret_cast<HWND>(wParam);
+		if (g_pasteConfirmActive || g_tabMenuActive || !IsManagedEnabledTerminal(terminal)) {
 			return 0;
 		}
+
 		g_pasteConfirmActive = TRUE;
-
-		HWND hWndUnderMouse  = g_mouseHookWnd;
-		g_mouseHookWnd = NULL; // 无论是否弹窗都要清空，避免残留失效句柄
-		if (!hWndUnderMouse || !IsWindow(hWndUnderMouse)) {
-			g_pasteConfirmActive = FALSE;
-			return 0;
-		}
-
+		int result = IDOK;
 		int len = clipboardLen();
-		if (len <= 200) {
-			g_insideHook = TRUE;  // 开始模拟前设置标记
-			// 模拟发送右键按下消息
-			SendMessage(hWndUnderMouse, WM_RBUTTONDOWN, MK_RBUTTON, NULL);
-			// 发送右键释放消息（完成点击）
-			SendMessage(hWndUnderMouse, WM_RBUTTONUP, 0, NULL);
-			g_insideHook = FALSE; // 模拟完成后清除标记
-			g_pasteConfirmActive = FALSE;
-			return 0;
+		if (len > 200) {
+			wchar_t msg[256];
+			FormatString(msg, 256, IDS_TIP_CLIPBOARD_LEN, len);
+			wchar_t caption[256] = { 0 };
+			wcscpy_s(caption, _countof(caption), GetString(IDS_TIP_CONFIRM_PASTE));
+			result = MessageBox(hWnd, msg, caption, MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST);
 		}
 
-		wchar_t msg[256];
-		FormatString(msg, 256, IDS_TIP_CLIPBOARD_LEN, len);
-		// GetString 返回共享静态缓冲区，调用前先拷出来；
-		// owner 必须设为主窗口，不能用被内嵌的 Putty 子窗口：
-		// 子窗口关闭/切标签后确认框会变成无主窗口且仍为模态，键盘焦点留在上面，
-		// 此时 Ctrl+C 会把确认框文本复制进剪贴板，且只能重启恢复。
-		wchar_t caption[256] = { 0 };
-		wcscpy_s(caption, _countof(caption), GetString(IDS_TIP_CONFIRM_PASTE));
-		int result = MessageBox(hWnd, msg, caption,
-			MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST);
-
-		if (result == IDOK) {
-			g_insideHook = TRUE;  // 开始模拟前设置标记
-			// 模拟发送右键按下消息
-			SendMessage(hWndUnderMouse, WM_RBUTTONDOWN, MK_RBUTTON, NULL);
-			// 发送右键释放消息（完成点击）
-			SendMessage(hWndUnderMouse, WM_RBUTTONUP, 0, NULL);
-			g_insideHook = FALSE; // 模拟完成后清除标记
+		if (result == IDOK && IsManagedEnabledTerminal(terminal)) {
+			PostMessage(terminal, WM_RBUTTONDOWN, MK_RBUTTON, 0);
+			PostMessage(terminal, WM_RBUTTONUP, 0, 0);
 		}
 		g_pasteConfirmActive = FALSE;
 		return 0;
@@ -1203,15 +1165,23 @@ BOOL setTabWindowPos(HWND hostWinHandle, HWND attachWindowHandle, RECT rc, BOOL 
 }
 
 static LRESULT ShowTabContextMenu(HWND tab, HMENU menu, HWND owner, POINT screenPoint) {
+	if (g_tabMenuActive || g_pasteConfirmActive || !IsWindowEnabled(owner) ||
+		!IsTabStripHit(WindowFromPhysicalPoint(screenPoint), screenPoint)) {
+		return 0;
+	}
 	int tabIndex = GetTabIndexAtPhysicalPoint(tab, screenPoint);
 	if (tabIndex < 0 || !PhysicalToLogicalPointForPerMonitorDPI(owner, &screenPoint)) {
 		return 0;
 	}
 
-	int numTabs = TabCtrl_GetItemCount(tab);
-	g_tabHitIndex = tabIndex;
 	TCCUSTOMITEM tabCtrlItemInfo = { 0 };
 	getTabItemInfo(tab, tabIndex, &tabCtrlItemInfo);
+	if (!tabCtrlItemInfo.attachWindowHandle) {
+		return 0;
+	}
+
+	int numTabs = TabCtrl_GetItemCount(tab);
+	g_tabHitIndex = tabIndex;
 
 	EnableMenuItem(menu, ID_TAB_DETACH, !(tabCtrlItemInfo.attachProcessId > 0));
 	EnableMenuItem(menu, ID_TAB_REFRESH, (tabCtrlItemInfo.attachProcessId > 0));
@@ -1221,7 +1191,13 @@ static LRESULT ShowTabContextMenu(HWND tab, HMENU menu, HWND owner, POINT screen
 	EnableMenuItem(menu, ID_TAB_MOVETORIGHTMOST, !(tabIndex < (numTabs - 1)));
 	EnableMenuItem(menu, ID_TAB_CLONE, (tabCtrlItemInfo.command == NULL));
 
+	// A click claimed by the hook does not activate the menu owner through normal mouse input.
+	g_tabMenuActive = TRUE;
+	if (GetForegroundWindow() != owner) {
+		SetForegroundWindow(owner);
+	}
 	UINT command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, screenPoint.x, screenPoint.y, 0, owner, NULL);
+	g_tabMenuActive = FALSE;
 	if (command) {
 		g_tabHitIndex = FindTabByHostWindow(tab, tabCtrlItemInfo.hostWindowHandle);
 		if (g_tabHitIndex >= 0) {
