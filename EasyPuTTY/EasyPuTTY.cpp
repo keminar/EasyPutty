@@ -1176,7 +1176,7 @@ static LRESULT ShowTabContextMenu(HWND tab, HMENU menu, HWND owner, POINT screen
 
 	TCCUSTOMITEM tabCtrlItemInfo = { 0 };
 	getTabItemInfo(tab, tabIndex, &tabCtrlItemInfo);
-	if (!tabCtrlItemInfo.attachWindowHandle) {
+	if (!IsWindow(tabCtrlItemInfo.hostWindowHandle)) {
 		return 0;
 	}
 
